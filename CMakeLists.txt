@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(brcm-emmc VERSION 1.9.0)
+project(brcm-emmc VERSION 2.0.0)
 
 include(cmake/bin2h.cmake)
 include(cmake/verstring.cmake)
