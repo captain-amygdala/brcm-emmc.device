@@ -369,8 +369,25 @@ APTR Init(struct ExecBase *SysBase asm("a6"))
                 DT_CloseKey(key);
             }
 
+            /* Fallback for BCM2712 (Pi 5 / CM5): SDHCI @ 0xf2fff000, GIO_AON @ 0xf2517c00 */
+            if (EMMCBase->emmc_Regs == NULL)
+            {
+                APTR pi5_mmio = DT_OpenKey("/emu68/bcm2712-mmio");
+                if (pi5_mmio != NULL)
+                {
+                    DT_CloseKey(pi5_mmio);
+                    EMMCBase->emmc_IsBCM2712 = 1;
+                    EMMCBase->emmc_Regs = (APTR)0xf2fff000;
+                    EMMCBase->emmc_GioAon = (APTR)0xf2517c00;
+                    if (EMMCBase->emmc_MailBox == NULL)
+                        EMMCBase->emmc_MailBox = (APTR)0xf4013880;
+                    bug("[brcm-emmc] BCM2712 SDHCI @ %08lx, Mailbox @ %08lx\n",
+                        (ULONG)EMMCBase->emmc_Regs, (ULONG)EMMCBase->emmc_MailBox);
+                }
+            }
+
             /* Open /soc key and learn about VC4 to CPU mapping. Use it to adjust the addresses obtained above */
-            key = DT_OpenKey("/soc");
+            key = EMMCBase->emmc_IsBCM2712 ? NULL : DT_OpenKey("/soc");
             if (key)
             {
                 int size_cells = 1;
@@ -424,8 +441,11 @@ APTR Init(struct ExecBase *SysBase asm("a6"))
                 }
 
                 /* Enable eMMC clock */
-                set_clock_state(0x0c, 1, EMMCBase);
-                set_clock_state(1, 1, EMMCBase);
+                if (!EMMCBase->emmc_IsBCM2712)
+                {
+                    set_clock_state(0x0c, 1, EMMCBase);
+                    set_clock_state(1, 1, EMMCBase);
+                }
 
                 if (emmc_card_init(EMMCBase) == 0)
                 {
