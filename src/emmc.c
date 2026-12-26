@@ -1,4 +1,6 @@
 #include <exec/types.h>
+#include <exec/execbase.h>
+#include <proto/exec.h>
 #include <stdint.h>
 #include "emmc.h"
 #include "mbox.h"
@@ -104,6 +106,95 @@ void led(int on, struct EMMCBase *EMMCBase)
     }
 }
 
+int adma2_build_table(ADMA2Desc *descs, uint32_t phys_addr, uint32_t byte_len)
+{
+    int desc_count = 0;
+    
+    while (byte_len > 0) {
+        /* Some ADMA2 devices do not like length of 65536 bytes, use not more than 65532 */
+        uint32_t len = byte_len > 65532 ? 65532 : byte_len;
+
+        /*
+            Length field is bits [31:16].
+            A value of 0 means 65536 — use that for full 64 KiB chunks.
+            Non-zero values 1..65535 are literal.
+        */
+        uint32_t len_field = (len == 65536) ? 0 : len;
+        descs->attr = LE32((len_field << 16)
+                        | ADMA2_ACT_TRAN
+                        | ADMA2_VALID
+                        | ((byte_len == len) ? ADMA2_END : 0));
+        descs->addr = LE32(phys_addr);
+
+        desc_count++;
+        phys_addr += len;
+        byte_len -= len;
+        descs++;
+    }
+    
+    return desc_count;
+}
+
+static inline uint32_t wait_for_interrupt_no_irq(struct EMMCBase *EMMCBase, uint32_t mask, uint32_t timeout)
+{
+    TIMEOUT_WAIT((rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT) & mask), timeout);
+    return rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
+}
+
+uint32_t wait_for_interrupt(struct EMMCBase *EMMCBase, uint32_t mask, uint32_t timeout)
+{
+    struct ExecBase *SysBase = EMMCBase->emmc_SysBase;
+    struct EMMCUnit *unit = EMMCBase->emmc_CurrentUnit;
+
+    /* If interrupt is already there, there is no need to wait */
+    ULONG status = rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
+    if (status & mask) {
+        return status;
+    }
+
+    /* If current unit was not set or interrupts were not enabled by user, go for polling */
+    if (unit == NULL || EMMCBase->emmc_UseInterrupts == 0) {
+        TIMEOUT_WAIT((rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT) & mask), timeout);
+        return rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
+    }
+    else {
+        //bug("[brcm-emmc] interrupt based wait_for_interrupt mask %08lx timeout %lu us\n", mask, timeout);
+        //bug("[brcm-emmc] ThisTask=%08lx\n", (ULONG)FindTask(NULL));
+
+        /* Send the timer request for the timeout */
+        unit->su_TimeReq->tr_time.tv_secs = timeout / 1000000;
+        unit->su_TimeReq->tr_time.tv_micro = timeout % 1000000;
+        unit->su_TimeReq->tr_node.io_Command = TR_ADDREQUEST;
+
+        const ULONG sigset = (1 << unit->su_InterruptSignal) | (1 << unit->su_TimePort->mp_SigBit);
+        SetSignal(0, sigset);
+
+        SendIO((struct IORequest *)unit->su_TimeReq);
+
+        /* Unmask interrupts we are waiting for */
+        wr32(EMMCBase->emmc_Regs, EMMC_IRPT_EN, mask);
+        
+        ULONG recived;
+        if ((recived = Wait(sigset)) & (1 << unit->su_TimePort->mp_SigBit))
+        {
+            WaitIO((struct IORequest *)unit->su_TimeReq);
+            //bug("[brcm-emmc] wait_for_interrupt timeout with status %08lx, signals %08lx\n", rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT), recived);
+
+            wr32(EMMCBase->emmc_Regs, EMMC_IRPT_EN, 0);
+            return rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
+        }
+        else
+        {
+            AbortIO((struct IORequest *)unit->su_TimeReq);
+            WaitIO((struct IORequest *)unit->su_TimeReq);
+            
+            //bug("[brcm-emmc] wait_for_interrupt completed normally\n");
+
+            return rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
+        }
+    }
+}
+
 void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct EMMCBase *EMMCBase)
 {
     struct ExecBase *SysBase = EMMCBase->emmc_SysBase;
@@ -131,6 +222,28 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct EMMCBase *EMMCBase)
         }
     }
 
+    /* Is DMA command? Build ADMA2 table in that case */
+    if (cmd & SD_CMD_DMA)
+    {
+        ADMA2Desc *desc = EMMCBase->emmc_ADMA2Table;
+        ULONG length = 0;
+        
+        int desc_count = adma2_build_table(desc, (uint32_t)EMMCBase->emmc_Buffer, EMMCBase->emmc_BlockSize * EMMCBase->emmc_BlocksToTransfer);
+        
+        if (EMMCBase->emmc_Verbose > 1) {
+            bug("[brcm-emmc] ADMA2 Table built with %ld entries:\n", desc_count);
+            for (int i=0; i < desc_count; i++) {
+                bug("[brcm-emmc]   %04ld: attr=%08lx addr=%08lx\n", i, LE32(desc[i].attr), LE32(desc[i].addr));
+            }
+        }
+
+        length = desc_count * sizeof(ADMA2Desc);
+
+        CachePreDMA(desc, &length, DMA_ReadFromRAM);
+
+        wr32(EMMCBase->emmc_Regs, EMMC_ADMA_SA, (uint32_t)desc);
+    }
+
     uint32_t blksizecnt = EMMCBase->emmc_BlockSize | (EMMCBase->emmc_BlocksToTransfer << 16);
 
     wr32(EMMCBase->emmc_Regs, EMMC_BLKSIZECNT, blksizecnt);
@@ -149,8 +262,7 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct EMMCBase *EMMCBase)
     //SDCardBase->sd_Delay(10, SDCardBase);
 
     // Wait for command complete interrupt
-    TIMEOUT_WAIT((rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT) & 0x8001), timeout);
-    uint32_t irpts = rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
+    uint32_t irpts = ((cmd & SD_CMD_DMA) ? wait_for_interrupt_no_irq(EMMCBase, 0x8001, timeout) : wait_for_interrupt(EMMCBase, 0x8001, timeout));
 
     // Clear command complete status
     wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0001);
@@ -183,81 +295,99 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct EMMCBase *EMMCBase)
             EMMCBase->emmc_Res3 = rd32(EMMCBase->emmc_Regs, EMMC_RESP3);
             break;
     }
-    // If with data, wait for the appropriate interrupt
-    if(cmd & SD_CMD_ISDATA)
+
+    if (cmd & SD_CMD_DMA)
     {
-        uint32_t wr_irpt;
-        int is_write = 0;
-        if(cmd & SD_CMD_DAT_DIR_CH)
-            wr_irpt = (1 << 5);     // read
-        else
+        irpts = wait_for_interrupt(EMMCBase, 0x8002, timeout);
+        //bug("[brcm-emmc] DMA transfer complete, irpt = %08lx\n", irpts);
+        wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0002);
+     
+        if(((irpts & 0xffff0002) != 0x2) && ((irpts & 0xffff0002) != 0x100002))
         {
-            is_write = 1;
-            wr_irpt = (1 << 4);     // write
-        }
-
-        int cur_block = 0;
-        uint32_t *cur_buf_addr = (uint32_t *)EMMCBase->emmc_Buffer;
-        while(cur_block < EMMCBase->emmc_BlocksToTransfer)
-        {
-            tout = timeout / 100;
-            TIMEOUT_WAIT((rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT) & (wr_irpt | 0x8000)), timeout);
-            irpts = rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
-            wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0000 | wr_irpt);
-
-            if((irpts & (0xffff0000 | wr_irpt)) != wr_irpt)
-            {
-                bug("[brcm-emmc] Error occured whilst waiting for data ready interrupt (%08lx)\n", irpts);
-
-                EMMCBase->emmc_LastError = irpts & 0xffff0000;
-                EMMCBase->emmc_LastInterrupt = irpts;
-                return;
-            }
-
-            // Transfer the block
-            UWORD cur_byte_no = 0;
-            while(cur_byte_no < EMMCBase->emmc_BlockSize)
-            {
-                if(is_write)
-				{
-					uint32_t data = *(ULONG*)cur_buf_addr;
-                    wr32be(EMMCBase->emmc_Regs, EMMC_DATA, data);
-				}
-                else
-				{
-					uint32_t data = rd32be(EMMCBase->emmc_Regs, EMMC_DATA);
-					*(ULONG*)cur_buf_addr = data;
-				}
-                cur_byte_no += 4;
-                cur_buf_addr++;
-            }
-
-            cur_block++;
+            bug("[brcm-emmc] Error occured whilst waiting for DMA transfer complete interrupt (%08lx)\n", irpts);
+            EMMCBase->emmc_LastError = irpts & 0xffff0000;
+            EMMCBase->emmc_LastInterrupt = irpts;
+            return;
         }
     }
-    // Wait for transfer complete (set if read/write transfer or with busy)
-    if((((cmd & SD_CMD_RSPNS_TYPE_MASK) == SD_CMD_RSPNS_TYPE_48B) ||
-       (cmd & SD_CMD_ISDATA)))
+    else
     {
-        // First check command inhibit (DAT) is not already 0
-        if((rd32(EMMCBase->emmc_Regs, EMMC_STATUS) & 0x2) == 0)
-            wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0002);
-        else
+        // If with data, wait for the appropriate interrupt
+        if(cmd & SD_CMD_ISDATA)
         {
-            TIMEOUT_WAIT((rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT) & 0x8002), timeout);
-            irpts = rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
-            wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0002);
-
-            // Handle the case where both data timeout and transfer complete
-            //  are set - transfer complete overrides data timeout: HCSS 2.2.17
-            if(((irpts & 0xffff0002) != 0x2) && ((irpts & 0xffff0002) != 0x100002))
+            uint32_t wr_irpt;
+            int is_write = 0;
+            if(cmd & SD_CMD_DAT_DIR_CH)
+                wr_irpt = (1 << 5);     // read
+            else
             {
-                bug("[brcm-emmc] Error occured whilst waiting for transfer complete interrupt (%08lx)\n", irpts);
-                EMMCBase->emmc_LastError = irpts & 0xffff0000;
-                EMMCBase->emmc_LastInterrupt = irpts;
-                return;
+                is_write = 1;
+                wr_irpt = (1 << 4);     // write
             }
-            wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0002);
+
+            int cur_block = 0;
+            uint32_t *cur_buf_addr = (uint32_t *)EMMCBase->emmc_Buffer;
+            while(cur_block < EMMCBase->emmc_BlocksToTransfer)
+            {
+                tout = timeout / 100;
+                TIMEOUT_WAIT((rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT) & (wr_irpt | 0x8000)), timeout);
+                irpts = rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
+                wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0000 | wr_irpt);
+
+                if((irpts & (0xffff0000 | wr_irpt)) != wr_irpt)
+                {
+                    bug("[brcm-emmc] Error occured whilst waiting for data ready interrupt (%08lx)\n", irpts);
+
+                    EMMCBase->emmc_LastError = irpts & 0xffff0000;
+                    EMMCBase->emmc_LastInterrupt = irpts;
+                    return;
+                }
+
+                // Transfer the block
+                UWORD cur_byte_no = 0;
+                while(cur_byte_no < EMMCBase->emmc_BlockSize)
+                {
+                    if(is_write)
+                    {
+                        uint32_t data = *(ULONG*)cur_buf_addr;
+                        wr32be(EMMCBase->emmc_Regs, EMMC_DATA, data);
+                    }
+                    else
+                    {
+                        uint32_t data = rd32be(EMMCBase->emmc_Regs, EMMC_DATA);
+                        *(ULONG*)cur_buf_addr = data;
+                    }
+                    cur_byte_no += 4;
+                    cur_buf_addr++;
+                }
+
+                cur_block++;
+            }
+        }
+        // Wait for transfer complete (set if read/write transfer or with busy)
+        if((((cmd & SD_CMD_RSPNS_TYPE_MASK) == SD_CMD_RSPNS_TYPE_48B) ||
+        (cmd & SD_CMD_ISDATA)))
+        {
+            // First check command inhibit (DAT) is not already 0
+            if((rd32(EMMCBase->emmc_Regs, EMMC_STATUS) & 0x2) == 0)
+                wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0002);
+            else
+            {
+                TIMEOUT_WAIT((rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT) & 0x8002), timeout);
+                irpts = rd32(EMMCBase->emmc_Regs, EMMC_INTERRUPT);
+                wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0002);
+
+                // Handle the case where both data timeout and transfer complete
+                //  are set - transfer complete overrides data timeout: HCSS 2.2.17
+                if(((irpts & 0xffff0002) != 0x2) && ((irpts & 0xffff0002) != 0x100002))
+                {
+                    bug("[brcm-emmc] Error occured whilst waiting for transfer complete interrupt (%08lx)\n", irpts);
+                    EMMCBase->emmc_LastError = irpts & 0xffff0000;
+                    EMMCBase->emmc_LastInterrupt = irpts;
+                    return;
+                }
+                wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffff0002);
+            }
         }
     }
     EMMCBase->emmc_LastCMDSuccess = 1;
@@ -415,6 +545,11 @@ static void emmc_handle_interrupts(struct EMMCBase *EMMCBase)
 
 void emmc_cmd(ULONG command, ULONG arg, ULONG timeout, struct EMMCBase *EMMCBase)
 {
+    struct ExecBase *SysBase = EMMCBase->emmc_SysBase;
+    APTR buffer = EMMCBase->emmc_Buffer;
+    BYTE ram_to_device = (command & SD_CMD_DAT_DIR_CH) == 0;
+    ULONG length = EMMCBase->emmc_BlockSize * EMMCBase->emmc_BlocksToTransfer;
+
     // First, handle any pending interrupts
     emmc_handle_interrupts(EMMCBase);
 
@@ -424,6 +559,11 @@ void emmc_cmd(ULONG command, ULONG arg, ULONG timeout, struct EMMCBase *EMMCBase
     {
         EMMCBase->emmc_LastCMDSuccess = 0;
         return;
+    }
+
+    if (command & SD_CMD_DMA) {
+        /* Flush caches, do not use synchronization barrier, that one comes in cmd_int */
+        CachePreDMA(buffer, &length, (ram_to_device ? DMA_ReadFromRAM : 0) | DMAF_NoSync);
     }
 
     // Now run the appropriate commands by calling sd_issue_command_int()
@@ -448,8 +588,11 @@ void emmc_cmd(ULONG command, ULONG arg, ULONG timeout, struct EMMCBase *EMMCBase
         EMMCBase->emmc_LastCMD = command;
         cmd_int(command, arg, timeout, EMMCBase);
     }
-}
 
+    if (command & SD_CMD_DMA) {
+        CachePostDMA(buffer, &length, ram_to_device ? DMA_ReadFromRAM : 0);
+    }
+}
 
 // Set the clock dividers to generate a target value
 static uint32_t emmc_get_clock_divider(uint32_t base_clock, uint32_t target_rate)
@@ -623,7 +766,7 @@ int emmc_microsd_init(struct EMMCBase *EMMCBase)
     delay(2000, EMMCBase);
 
     // Mask off sending interrupts to the ARM
-    wr32(EMMCBase->emmc_Regs, EMMC_IRPT_EN, 0);
+    wr32(EMMCBase->emmc_Regs, EMMC_IRPT_EN, 0); //0xffffffff);
     // Reset interrupts
     wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffffffff);
 
@@ -650,6 +793,15 @@ int emmc_microsd_init(struct EMMCBase *EMMCBase)
     wr32(EMMCBase->emmc_Regs, EMMC_CONTROL0, control0);
     delay(2000, EMMCBase);
 
+    // Enable ADMA2 mode
+    control0 = rd32(EMMCBase->emmc_Regs, EMMC_CONTROL0);
+    control0 &= ~(3 << 3);
+    control0 |= (2 << 3);
+    wr32(EMMCBase->emmc_Regs, EMMC_CONTROL0, control0);
+    
+    bug("[brcm-emmc] ADMA2 mode enabled, control0: %08lx, control1: %08lx\n",
+        rd32(EMMCBase->emmc_Regs, EMMC_CONTROL0),
+        rd32(EMMCBase->emmc_Regs, EMMC_CONTROL1));
 
     // Send CMD0 to the card (reset to idle state)
 	emmc_cmd(GO_IDLE_STATE, 0, 500000, EMMCBase);
@@ -1061,7 +1213,7 @@ int emmc_card_init(struct EMMCBase *EMMCBase)
     delay(2000, EMMCBase);
 
     // Mask off sending interrupts to the ARM
-    wr32(EMMCBase->emmc_Regs, EMMC_IRPT_EN, 0);
+    wr32(EMMCBase->emmc_Regs, EMMC_IRPT_EN, 0); //0xffffffff);
     // Reset interrupts
     wr32(EMMCBase->emmc_Regs, EMMC_INTERRUPT, 0xffffffff);
 
@@ -1087,6 +1239,16 @@ int emmc_card_init(struct EMMCBase *EMMCBase)
     control0 |= 0x00000100;
     wr32(EMMCBase->emmc_Regs, EMMC_CONTROL0, control0);
     delay(2000, EMMCBase);
+
+    // Enable ADMA2 mode
+    control0 = rd32(EMMCBase->emmc_Regs, EMMC_CONTROL0);
+    control0 &= ~(3 << 3);
+    control0 |= (2 << 3);
+    wr32(EMMCBase->emmc_Regs, EMMC_CONTROL0, control0);
+    
+    bug("[brcm-emmc] ADMA2 mode enabled, control0: %08lx, control1: %08lx\n",
+        rd32(EMMCBase->emmc_Regs, EMMC_CONTROL0),
+        rd32(EMMCBase->emmc_Regs, EMMC_CONTROL1));
 
     // Send CMD0 to the card (reset to idle state)
 	emmc_cmd(GO_IDLE_STATE, 0, 500000, EMMCBase);
@@ -1261,18 +1423,17 @@ int emmc_card_init(struct EMMCBase *EMMCBase)
     return 0;
 }
 
-
 int ensure_data_mode(struct EMMCBase *EMMCBase)
 {
     struct ExecBase *SysBase = EMMCBase->emmc_SysBase;
 
-	if(EMMCBase->emmc_CardRCA == 0)
-	{
-		// Try again to initialise the card
-		int ret = emmc_card_init(EMMCBase);
-		if(ret != 0)
-			return ret;
-	}
+    if(EMMCBase->emmc_CardRCA == 0)
+    {
+        // Try again to initialise the card
+        int ret = emmc_card_init(EMMCBase);
+        if(ret != 0)
+            return ret;
+    }
 
     emmc_cmd(SEND_STATUS, EMMCBase->emmc_CardRCA << 16, 500000, EMMCBase);
     if(FAIL(EMMCBase))
@@ -1282,101 +1443,113 @@ int ensure_data_mode(struct EMMCBase *EMMCBase)
         return -1;
     }
 
-	uint32_t status = EMMCBase->emmc_Res0;
-	uint32_t cur_state = (status >> 9) & 0xf;
+    uint32_t status = EMMCBase->emmc_Res0;
+    uint32_t cur_state = (status >> 9) & 0xf;
 
-	if(cur_state == 3)
-	{
-		// Currently in the stand-by state - select it
-		emmc_cmd(SELECT_CARD, EMMCBase->emmc_CardRCA << 16, 500000, EMMCBase);
-		if(FAIL(EMMCBase))
-		{
-			bug("[brcm-emmc] ensure_data_mode() no response from CMD7\n");
-			EMMCBase->emmc_CardRCA = 0;
-			return -1;
-		}
-	}
-	else if(cur_state == 5)
-	{
-		// In the data transfer state - cancel the transmission
-		emmc_cmd(STOP_TRANSMISSION, 0, 500000, EMMCBase);
-		if(FAIL(EMMCBase))
-		{
-			bug("[brcm-emmc] ensure_data_mode() no response from CMD12\n");
-			EMMCBase->emmc_CardRCA = 0;
-			return -1;
-		}
+    if(cur_state == 3)
+    {
+        // Currently in the stand-by state - select it
+        emmc_cmd(SELECT_CARD, EMMCBase->emmc_CardRCA << 16, 500000, EMMCBase);
+        if(FAIL(EMMCBase))
+        {
+            bug("[brcm-emmc] ensure_data_mode() no response from CMD7\n");
+            EMMCBase->emmc_CardRCA = 0;
+            return -1;
+        }
+    }
+    else if(cur_state == 5)
+    {
+        // In the data transfer state - cancel the transmission
+        emmc_cmd(STOP_TRANSMISSION, 0, 500000, EMMCBase);
+        if(FAIL(EMMCBase))
+        {
+            bug("[brcm-emmc] ensure_data_mode() no response from CMD12\n");
+            EMMCBase->emmc_CardRCA = 0;
+            return -1;
+        }
 
-		// Reset the data circuit
-		emmc_reset_dat(EMMCBase);
-	}
-	else if(cur_state != 4)
-	{
-		// Not in the transfer state - re-initialise
-		int ret = emmc_card_init(EMMCBase);
-		if(ret != 0)
-			return ret;
-	}
+        // Reset the data circuit
+        emmc_reset_dat(EMMCBase);
+    }
+    else if(cur_state != 4)
+    {
+        // Not in the transfer state - re-initialise
+        int ret = emmc_card_init(EMMCBase);
+        if(ret != 0)
+            return ret;
+    }
 
-	// Check again that we're now in the correct mode
-	if(cur_state != 4)
-	{
-		bug("[brcm-emmc] ensure_data_mode() rechecking status: ");
+    // Check again that we're now in the correct mode
+    if(cur_state != 4)
+    {
+        bug("[brcm-emmc] ensure_data_mode() rechecking status: ");
         emmc_cmd(SEND_STATUS, EMMCBase->emmc_CardRCA << 16, 500000, EMMCBase);
         if(FAIL(EMMCBase))
-		{
-			bug("no response from CMD13\n");
-			EMMCBase->emmc_CardRCA = 0;
-			return -1;
-		}
-		status = EMMCBase->emmc_Res0;
-		cur_state = (status >> 9) & 0xf;
+        {
+            bug("no response from CMD13\n");
+            EMMCBase->emmc_CardRCA = 0;
+            return -1;
+        }
+        status = EMMCBase->emmc_Res0;
+        cur_state = (status >> 9) & 0xf;
 
-		bug("%ld\n", cur_state);
+        bug("%ld\n", cur_state);
 
-		if(cur_state != 4)
-		{
-			bug("[brcm-emmc] unable to initialise SD card to "
-					"data mode (state %ld)\n", cur_state);
-			EMMCBase->emmc_CardRCA = 0;
-			return -1;
-		}
-	}
+        if(cur_state != 4)
+        {
+            bug("[brcm-emmc] unable to initialise SD card to "
+                    "data mode (state %ld)\n", cur_state);
+            EMMCBase->emmc_CardRCA = 0;
+            return -1;
+        }
+    }
 
-	return 0;
+    EMMCBase->emmc_NeedEnsure = 0;
+    return 0;
 }
 
 static int emmc_do_data_command(int is_write, uint8_t *buf, uint32_t buf_size, uint32_t block_no, struct EMMCBase *EMMCBase)
 {
     struct ExecBase *SysBase = EMMCBase->emmc_SysBase;
+    BOOL do_dma = (ULONG)buf >= 0x01000000 && (ULONG)buf < 0x80000000;
 
-	// This is as per HCSS 3.7.2.1
-	if(buf_size < EMMCBase->emmc_BlockSize)
-	{
+    // This is as per HCSS 3.7.2.1
+    if(buf_size < EMMCBase->emmc_BlockSize)
+    {
         bug("[brcm-emmc] do_data_command() called with buffer size (%ld) less than "
             "block size (%ld)\n", buf_size, EMMCBase->emmc_BlockSize);
         return -1;
-	}
+    }
 
-	EMMCBase->emmc_BlocksToTransfer = buf_size / EMMCBase->emmc_BlockSize;
-	if(buf_size % EMMCBase->emmc_BlockSize)
-	{
+    EMMCBase->emmc_BlocksToTransfer = buf_size / EMMCBase->emmc_BlockSize;
+    if(buf_size % EMMCBase->emmc_BlockSize)
+    {
         bug("[brcm-emmc] do_data_command() called with buffer size (%ld) not an "
             "exact multiple of block size (%ld)\n", buf_size, EMMCBase->emmc_BlockSize);
         return -1;
-	}
-	EMMCBase->emmc_Buffer = buf;
+    }
+    EMMCBase->emmc_Buffer = buf;
 
-	// Decide on the command to use
-	int command;
-	if(is_write)
-	{
-	    if(EMMCBase->emmc_BlocksToTransfer > 1)
+    /* If DMA was not enabled by user, do not use it */
+    if (EMMCBase->emmc_UseDMA == 0) {
+        do_dma = FALSE;
+    }
+
+    /* Buffer not aligned on 64-byte boundary cannot do dma */
+    if ((ULONG)buf & 63) {
+        do_dma = FALSE;
+    }
+
+    // Decide on the command to use
+    int command;
+    if(is_write)
+    {
+        if(EMMCBase->emmc_BlocksToTransfer > 1)
             command = WRITE_MULTIPLE_BLOCK;
         else
             command = WRITE_BLOCK;
-	}
-	else
+    }
+    else
     {
         if(EMMCBase->emmc_BlocksToTransfer > 1)
             command = READ_MULTIPLE_BLOCK;
@@ -1384,10 +1557,14 @@ static int emmc_do_data_command(int is_write, uint8_t *buf, uint32_t buf_size, u
             command = READ_SINGLE_BLOCK;
     }
 
-	int retry_count = 0;
-	int max_retries = 5;
-	while(retry_count < max_retries)
-	{
+    if (do_dma) {
+        command |= SD_CMD_DMA;
+    }
+
+    int retry_count = 0;
+    int max_retries = 5;
+    while(retry_count < max_retries)
+    {
         emmc_cmd(command, block_no, 5000000, EMMCBase);
 
         if(SUCCESS(EMMCBase))
@@ -1414,8 +1591,8 @@ static int emmc_do_data_command(int is_write, uint8_t *buf, uint32_t buf_size, u
                 bug("Giving up.\n");
             */
         }
-	}
-	if(retry_count == max_retries)
+    }
+    if(retry_count == max_retries)
     {
         EMMCBase->emmc_CardRCA = 0;
         return -1;
@@ -1424,26 +1601,93 @@ static int emmc_do_data_command(int is_write, uint8_t *buf, uint32_t buf_size, u
     return 0;
 }
 
+inline void FastCopy(REGARG(APTR from, "a0"), REGARG(APTR to, "a1"), REGARG(ULONG length, "d0"))
+{
+    ULONG t1,t2,t3,t4,t5,t6,t7,t8;
+
+    asm volatile("\n1: movem.l (%0)+, %3/%4/%5/%6/%7/%8/%9/%10; movem.l %3/%4/%5/%6/%7/%8/%9/%10, (%1); sub.l #32, %2; lea.l 32(%1), %1; bne.b 1b"
+    :"+a"(from), "+a"(to), "+d"(length),
+        "=&r"(t1), "=&r"(t2), "=&r"(t3), "=&r"(t4), "=&r"(t5), "=&r"(t6), "=&r"(t7), "=&r"(t8) 
+    ::"cc"
+    );
+}
+
 int emmc_read(uint8_t *buf, uint32_t buf_size, uint32_t block_no, struct EMMCBase *EMMCBase)
 {
+    struct ExecBase *SysBase = EMMCBase->emmc_SysBase;
+
 	// Check the status of the card
-    if(ensure_data_mode(EMMCBase) != 0)
-        return -1;
+    
+    if (1 || EMMCBase->emmc_NeedEnsure) {
+        if(ensure_data_mode(EMMCBase) != 0)
+            return -1;
+    }
 
-    if(emmc_do_data_command(0, buf, buf_size, block_no, EMMCBase) < 0)
-        return -1;
+    if (EMMCBase->emmc_UseDMA && ((ULONG)buf & 63) != 0) {
+        ULONG size = buf_size;
+        while (size) {
+            ULONG sz = size > BOUNCE_BUFFER_SIZE ? BOUNCE_BUFFER_SIZE : size;
+            if (emmc_do_data_command(0, EMMCBase->emmc_BounceBuffer, sz, block_no, EMMCBase) < 0)
+                return -1;
+            
+            if (unlikely(size & 31)) {
+                if (unlikely((ULONG)buf & 3)) CopyMem(EMMCBase->emmc_BounceBuffer, buf, sz);
+                else CopyMemQuick(EMMCBase->emmc_BounceBuffer, buf, sz);
+            }
+            else {
+                FastCopy(EMMCBase->emmc_BounceBuffer, buf, sz);
+            }
 
+            block_no += sz / EMMCBase->emmc_BlockSize;
+            size -= sz;
+            buf += sz;
+        }
+    }
+    else {
+        if(emmc_do_data_command(0, buf, buf_size, block_no, EMMCBase) < 0)
+            return -1;
+    }
+    
 	return buf_size;
 }
 
 int emmc_write(uint8_t *buf, uint32_t buf_size, uint32_t block_no, struct EMMCBase *EMMCBase)
 {
-	// Check the status of the card
-    if(ensure_data_mode(EMMCBase) != 0)
-        return -1;
+    struct ExecBase *SysBase = EMMCBase->emmc_SysBase;
 
-    if(emmc_do_data_command(1, buf, buf_size, block_no, EMMCBase) < 0)
-        return -1;
+    // Check the status of the card
+    if (1 || EMMCBase->emmc_NeedEnsure) {
+        if(ensure_data_mode(EMMCBase) != 0)
+            return -1;
+    }
 
-	return buf_size;
+    if (EMMCBase->emmc_UseDMA && ((ULONG)buf & 63) != 0)
+    {
+        ULONG size = buf_size;
+        while (size) {
+            ULONG sz = size > BOUNCE_BUFFER_SIZE ? BOUNCE_BUFFER_SIZE : size;
+
+            if (unlikely(size & 31)) {
+                if (unlikely((ULONG)buf & 3)) CopyMem(buf, EMMCBase->emmc_BounceBuffer, sz);
+                else CopyMemQuick(buf, EMMCBase->emmc_BounceBuffer, sz);
+            }
+            else {
+                FastCopy(buf, EMMCBase->emmc_BounceBuffer, sz);
+            }
+
+            if (emmc_do_data_command(1, EMMCBase->emmc_BounceBuffer, sz, block_no, EMMCBase) < 0)
+                return -1;
+
+            block_no += sz / EMMCBase->emmc_BlockSize;
+            size -= sz;
+            buf += sz;
+        }
+    }
+    else
+    {
+        if(emmc_do_data_command(1, buf, buf_size, block_no, EMMCBase) < 0)
+            return -1;
+    }
+
+    return buf_size;
 }
