@@ -1601,7 +1601,7 @@ static int emmc_do_data_command(int is_write, uint8_t *buf, uint32_t buf_size, u
     return 0;
 }
 
-inline void FastCopy(REGARG(APTR from, "a0"), REGARG(APTR to, "a1"), REGARG(ULONG length, "d0"))
+static inline __attribute__((always_inline)) void FastCopy(REGARG(APTR from, "a0"), REGARG(APTR to, "a1"), REGARG(ULONG length, "d0"))
 {
     ULONG t1,t2,t3,t4,t5,t6,t7,t8;
 
