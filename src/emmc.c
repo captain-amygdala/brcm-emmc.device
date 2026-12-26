@@ -9,6 +9,32 @@ int emmc_power_cycle(struct EMMCBase *EMMCBase)
 
     bug("[brcm-emmc] powerCycle\n");
 
+    if (EMMCBase->emmc_IsBCM2712)
+    {
+        if (EMMCBase->emmc_GioAon != NULL)
+        {
+            ULONG g = rd32(EMMCBase->emmc_GioAon, 0x04);
+            if (g & EMMC_BCM2712_GIO_SD_VCC)
+            {
+                /* Pi 5 B: power-cycle SD_VCC & clear 1.8V signaling back to 3.3V */
+                g &= ~(EMMC_BCM2712_GIO_SD_VCC | EMMC_BCM2712_GIO_SD_1V8);
+                wr32(EMMCBase->emmc_GioAon, 0x04, g);
+                delay(50000, EMMCBase);
+                g |= EMMC_BCM2712_GIO_SD_VCC;
+                wr32(EMMCBase->emmc_GioAon, 0x04, g);
+                delay(50000, EMMCBase);
+            }
+            else
+            {
+                /* CM5: ensure 3.3V signaling */
+                wr32(EMMCBase->emmc_GioAon, 0x04, g & ~EMMC_BCM2712_GIO_SD_1V8);
+                delay(10000, EMMCBase);
+            }
+        }
+        wr32(EMMCBase->emmc_Regs, EMMC_BCM2712_CFG_MAX_50MHZ, 0);
+        return 0;
+    }
+
     bug("[brcm-emmc]   power OFF\n");
     set_power_state(0, 2, EMMCBase);
     set_extgpio_state(6, 0, EMMCBase);
@@ -20,8 +46,56 @@ int emmc_power_cycle(struct EMMCBase *EMMCBase)
     return set_power_state(0, 3, EMMCBase);
 }
 
+static void bcm2712_sdhci_post_reset(struct EMMCBase *EMMCBase, ULONG pin_sel)
+{
+    if (!EMMCBase->emmc_IsBCM2712)
+        return;
+
+    ULONG ps = rd32(EMMCBase->emmc_Regs, EMMC_BCM2712_CFG_SD_PIN_SEL);
+    wr32(EMMCBase->emmc_Regs, EMMC_BCM2712_CFG_SD_PIN_SEL, (ps & ~3UL) | (pin_sel & 3UL));
+
+    if ((rd32(EMMCBase->emmc_Regs, EMMC_STATUS) & (1UL << 16)) == 0)
+    {
+        /* Enable BCM2712 SDCD_N test override (bit31=1, bit30=0) when CD pin is unrouted (CM5) */
+        ULONG cfg = rd32(EMMCBase->emmc_Regs, EMMC_BCM2712_CFG_CTRL);
+        wr32(EMMCBase->emmc_Regs, EMMC_BCM2712_CFG_CTRL, (cfg | (1UL << 31)) & ~(1UL << 30));
+    }
+}
+
+static uint32_t emmc_get_base_clock(struct EMMCBase *EMMCBase)
+{
+    if (EMMCBase->emmc_IsBCM2712)
+    {
+        uint32_t clk = ((EMMCBase->emmc_Capabilities0 >> 8) & 0xff) * 1000000;
+        return clk ? clk : 200000000;
+    }
+
+    // Set eMMC clock to 200MHz
+    set_clock_rate(12, 250000000, EMMCBase);
+    set_clock_rate(1, 250000000, EMMCBase);
+
+    // Get the base clock rate
+    uint32_t base_clock = 0;
+    while (base_clock == 0) base_clock = get_clock_rate(12, EMMCBase);
+    return base_clock;
+}
+
 void led(int on, struct EMMCBase *EMMCBase)
 {
+    if (EMMCBase->emmc_IsBCM2712)
+    {
+        if (EMMCBase->emmc_GioAon != NULL)
+        {
+            ULONG g = rd32(EMMCBase->emmc_GioAon, 0x04);
+            if (on)
+                g &= ~EMMC_BCM2712_GIO_ACT_LED; /* Active-low: 0 = ON */
+            else
+                g |= EMMC_BCM2712_GIO_ACT_LED;  /* Active-low: 1 = OFF */
+            wr32(EMMCBase->emmc_GioAon, 0x04, g);
+        }
+        return;
+    }
+
     if (on) {
         wr32((APTR)0xf2200000, 0x20, 1 << 10);
     }
@@ -500,6 +574,8 @@ int emmc_microsd_init(struct EMMCBase *EMMCBase)
 
     bug("[brcm-emmc] Capabilities: %08lx:%08lx\n", EMMCBase->emmc_Capabilities1, EMMCBase->emmc_Capabilities0);
 
+    bcm2712_sdhci_post_reset(EMMCBase, EMMC_BCM2712_PIN_SEL_SD);
+
     TIMEOUT_WAIT(rd32(EMMCBase->emmc_Regs, EMMC_STATUS) & (1 << 16), 500000);
     uint32_t status_reg = rd32(EMMCBase->emmc_Regs, EMMC_STATUS);
     if((status_reg & (1 << 16)) == 0)
@@ -513,13 +589,7 @@ int emmc_microsd_init(struct EMMCBase *EMMCBase)
     // Clear control2
     wr32(EMMCBase->emmc_Regs, EMMC_CONTROL2, 0);
 
-    // Set eMMC clock to 200MHz
-    set_clock_rate(12, 250000000, EMMCBase);
-    set_clock_rate(1, 250000000, EMMCBase);
-
-    // Get the base clock rate
-    uint32_t base_clock = 0;
-    while (base_clock == 0) base_clock = get_clock_rate(12, EMMCBase);
+    uint32_t base_clock = emmc_get_base_clock(EMMCBase);
 
     bug("[brcm-emmc] Base clock: %ld Hz\n", base_clock);
 
@@ -942,6 +1012,8 @@ int emmc_card_init(struct EMMCBase *EMMCBase)
 
     bug("[brcm-emmc] Capabilities: %08lx:%08lx\n", EMMCBase->emmc_Capabilities1, EMMCBase->emmc_Capabilities0);
 
+    bcm2712_sdhci_post_reset(EMMCBase, EMMC_BCM2712_PIN_SEL_MMC);
+
     TIMEOUT_WAIT(rd32(EMMCBase->emmc_Regs, EMMC_STATUS) & (1 << 16), 500000);
     uint32_t status_reg = rd32(EMMCBase->emmc_Regs, EMMC_STATUS);
     if((status_reg & (1 << 16)) == 0)
@@ -955,13 +1027,7 @@ int emmc_card_init(struct EMMCBase *EMMCBase)
     // Clear control2
     wr32(EMMCBase->emmc_Regs, EMMC_CONTROL2, 0);
 
-    // Set eMMC clock to 200MHz
-    set_clock_rate(12, 250000000, EMMCBase);
-    set_clock_rate(1, 250000000, EMMCBase);
-
-    // Get the base clock rate
-    uint32_t base_clock = 0;
-    while (base_clock == 0) base_clock = get_clock_rate(12, EMMCBase);
+    uint32_t base_clock = emmc_get_base_clock(EMMCBase);
 
     bug("[brcm-emmc] Base clock: %ld Hz\n", base_clock);
 
