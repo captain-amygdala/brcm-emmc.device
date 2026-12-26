@@ -39,6 +39,7 @@ struct EMMCBase {
     struct Device       emmc_Device;
     struct ExecBase *   emmc_SysBase;
     APTR                emmc_ROMBase;
+    APTR                emmc_TimerBase;
     APTR                emmc_DeviceTreeBase;
     APTR                emmc_MailBox;
     APTR                emmc_Regs;

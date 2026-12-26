@@ -66,13 +66,13 @@ void* memcpy(void *dest, const void *source, long unsigned int size)
 void delay(ULONG us, struct EMMCBase *EMMCBase)
 {
 #if USE_BUSY_TIMER
-    ULONG timer = LE32(*(volatile ULONG*)0xf2003004);
+    ULONG timer = LE32(*(volatile ULONG*)((ULONG)EMMCBase->emmc_TimerBase + 4));
     ULONG end = timer + us;
 
     if (end < timer) {
-        while (end < LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
+        while (end < LE32(*(volatile ULONG*)((ULONG)EMMCBase->emmc_TimerBase + 4))) asm volatile("nop");
     }
-    while (end > LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
+    while (end > LE32(*(volatile ULONG*)((ULONG)EMMCBase->emmc_TimerBase + 4))) asm volatile("nop");
 #else
     struct ExecBase *SysBase = EMMCBase->emmc_SysBase;
     EMMCBase->emmc_Port.mp_SigTask = FindTask(NULL);
@@ -92,6 +92,59 @@ int strcmp(const char *s1, const char *s2)
         }
     }
     return (*(const unsigned char *)s1 - *(const unsigned char *)(s2 - 1));
+}
+
+static APTR FindDevice(const char *name, APTR DeviceTreeBase)
+{
+    APTR result = NULL;
+    APTR key;
+
+    /* VideoCore address of the mailbox, translated to the m68k physical address below */
+    if ((key = DT_OpenKey("/__symbols__")) != NULL)
+    {
+        CONST_STRPTR timer_alias = DT_GetPropValue(DT_FindProperty(key, name));
+
+        DT_CloseKey(key);
+
+        if (timer_alias != NULL && (key = DT_OpenKey(timer_alias)) != NULL)
+        {
+            int address_cells = 1;
+            int cpu_address_cells = 1;
+
+            const ULONG *addr = GetPropValueRecursive(key, "#address-cells", DeviceTreeBase);
+            const ULONG *cpu_addr = DT_GetPropValue(DT_FindProperty(DT_OpenKey("/"), "#address-cells"));
+            const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, "reg"));
+            APTR soc = DT_GetParent(key);
+            const ULONG *ranges = (soc != NULL) ? DT_GetPropValue(DT_FindProperty(soc, "ranges")) : NULL;
+
+            if (addr != NULL)
+                address_cells = *addr;
+
+            if (cpu_addr != NULL)
+                cpu_address_cells = *cpu_addr;
+
+            if (reg != NULL && ranges != NULL)
+            {
+                /* ranges is <child-address parent-address size>: the VideoCore side first, then the CPU side */
+                ULONG phys_vc4 = ranges[address_cells - 1];
+                ULONG phys_cpu = ranges[address_cells + cpu_address_cells - 1];
+                int i;
+                BOOL fits = TRUE;
+
+                /* Any non zero word above the lowest one of the CPU address is beyond 4 GB */
+                for (i = 0; i < cpu_address_cells - 1; i++)
+                {
+                    if (ranges[address_cells + i] != 0)
+                        fits = FALSE;
+                }
+
+                if (fits)
+                    result = (APTR)(reg[address_cells - 1] - phys_vc4 + phys_cpu);
+            }
+        }
+    }
+
+    return result;
 }
 
 APTR Init(struct ExecBase *SysBase asm("a6"))
@@ -180,6 +233,8 @@ APTR Init(struct ExecBase *SysBase asm("a6"))
             EMMCBase->emmc_BounceBuffer = (void *)(((ULONG)EMMCBase->emmc_BounceBuffer + 63) & ~63);
 
             EMMCBase->emmc_NeedEnsure = 1;
+            
+            EMMCBase->emmc_TimerBase = FindDevice("system_timer", DeviceTreeBase);
 
             InitSemaphore(&EMMCBase->emmc_Lock);
             EMMCBase->emmc_Port.mp_Flags = PA_SIGNAL;
