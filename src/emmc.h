@@ -86,6 +86,8 @@ struct EMMCBase {
     UBYTE               emmc_Verbose;
     UBYTE               emmc_isMicroSD;
     UBYTE               emmc_UseRawPutChar;
+    UBYTE               emmc_IsBCM2712;
+    APTR                emmc_GioAon;
 
     struct Interrupt    emmc_Interrupt;
 };
@@ -138,6 +140,16 @@ void UnitTask();
 #define EMMC_TUNE_STEPS_DDR	0x90
 #define EMMC_SPI_INT_SPT	0xF0
 #define EMMC_SLOTISR_VER	0xFC
+
+/* BCM2712 (Pi 5 / CM5) SDHCI companion config block (+0x400) & GIO_AON */
+#define EMMC_BCM2712_CFG_CTRL       0x400
+#define EMMC_BCM2712_CFG_SD_PIN_SEL 0x444
+#define EMMC_BCM2712_CFG_MAX_50MHZ  0x5AC
+#define EMMC_BCM2712_PIN_SEL_MMC    1
+#define EMMC_BCM2712_PIN_SEL_SD     2
+#define EMMC_BCM2712_GIO_SD_1V8     (1UL << 3)
+#define EMMC_BCM2712_GIO_SD_VCC     (1UL << 4)
+#define EMMC_BCM2712_GIO_ACT_LED    (1UL << 9)
 
 #define SD_CLOCK_ID         400000
 #define SD_CLOCK_NORMAL     25000000
