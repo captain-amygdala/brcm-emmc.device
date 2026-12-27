@@ -235,6 +235,8 @@ APTR Init(struct ExecBase *SysBase asm("a6"))
             EMMCBase->emmc_NeedEnsure = 1;
             
             EMMCBase->emmc_TimerBase = FindDevice("system_timer", DeviceTreeBase);
+            if (EMMCBase->emmc_TimerBase == NULL)
+                EMMCBase->emmc_TimerBase = (APTR)0xf2003000;
 
             InitSemaphore(&EMMCBase->emmc_Lock);
             EMMCBase->emmc_Port.mp_Flags = PA_SIGNAL;
@@ -485,7 +487,7 @@ APTR Init(struct ExecBase *SysBase asm("a6"))
             {
                 AddDevice((struct Device *)EMMCBase);
 
-                struct Library *GIC400_Base = OpenLibrary("gic400.library", 0);
+                struct Library *GIC400_Base = EMMCBase->emmc_IntNumber ? OpenLibrary("gic400.library", 0) : NULL;
                 if (GIC400_Base) {
                     EMMCBase->emmc_Interrupt.is_Node.ln_Type = NT_INTERRUPT;
                     EMMCBase->emmc_Interrupt.is_Node.ln_Name = EMMCBase->emmc_Device.dd_Library.lib_Node.ln_Name;
@@ -493,6 +495,8 @@ APTR Init(struct ExecBase *SysBase asm("a6"))
                     EMMCBase->emmc_Interrupt.is_Code = (APTR)EMMC_InterruptHandler;
 
                     AddIntServerEx(EMMCBase->emmc_IntNumber, 0, FALSE, &EMMCBase->emmc_Interrupt);
+                } else {
+                    EMMCBase->emmc_UseInterrupts = 0;
                 }
 
                 /* Enable eMMC clock */
